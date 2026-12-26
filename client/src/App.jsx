@@ -6,10 +6,11 @@ import { useSelector } from 'react-redux'
 import Dashboard from './Pages/Dashboard.jsx'
 import Generate from './Pages/Generate.jsx'
 import Pricing from './Pages/Pricing.jsx'
+import GenerationProgress from './Components/GenerationProgress.jsx'
 const Editor = React.lazy(() => import("./Pages/Editor.jsx"))
 function SiteEditor() {
   const { id } = useParams()
-  return <React.Suspense fallback={<p>Loading…</p>}><Editor key={id} /></React.Suspense>
+  return <React.Suspense fallback={<div className="min-h-dvh grid place-items-center"><GenerationProgress stage="opening" /></div>}><Editor key={id} /></React.Suspense>
 }
 export const serverURL = ""
 const App = () => {

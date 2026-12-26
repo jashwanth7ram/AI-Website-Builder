@@ -1,6 +1,6 @@
 import axios from 'axios'
 import React from 'react'
-import { ArrowLeft, ExternalLink, Trash2 } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, Trash2 } from 'lucide-react'
 import { Link, useNavigate } from 'react-router-dom'
 import { motion } from "motion/react"
 import { useSelector } from 'react-redux'
@@ -29,7 +29,7 @@ const WebsiteCard = ({ site, publishedSection = false, onDelete }) => {
       {site.deployed && (
         <a href={publishedURL} target="_blank" rel="noopener noreferrer"
           className="mt-4 inline-flex items-center gap-1.5 text-sm text-green-300 hover:text-white transition">
-          View published app <ExternalLink size={14} aria-hidden="true" />
+          View published app <ArrowUpRight size={14} aria-hidden="true" />
         </a>
       )}
     </article>

@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import { useRef, useState } from 'react'
 import { ArrowLeft } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { motion } from "motion/react"
@@ -7,6 +7,7 @@ import axios from 'axios'
 import { useDispatch, useSelector } from 'react-redux'
 import { setUserdata } from '../redux/userSlice'
 import WebsitePrompt from '../Components/WebsitePrompt.jsx'
+import GenerationProgress, { ProgressSpinner } from '../Components/GenerationProgress.jsx'
 const Generate = () => {
   const navigate = useNavigate()
   const dispatch = useDispatch()
@@ -14,11 +15,14 @@ const Generate = () => {
   const [prompt,setPrompt] = useState("")
   const [busy,setBusy] = useState(false)
   const [error,setError] = useState("")
+  const generating = useRef(false)
   const handleGenerateWebsite = async (prompt)=>{
+    if (generating.current || userdata.credits < 50) return
     if (prompt.trim().length < 20) {
-    alert("Please enter at least 20 characters.");
-    return;
-  }
+      setError("Please enter at least 20 characters.")
+      return
+    }
+    generating.current = true
     try {
       setBusy(true)
       setError("")
@@ -35,6 +39,7 @@ const Generate = () => {
     } catch (error) {
       setError(error.response?.data?.message || "Unable to connect. Try again.")
     } finally {
+      generating.current = false
       setBusy(false)
     }
   }
@@ -67,16 +72,20 @@ const Generate = () => {
           <p
             className='text-zinc-400 max-w-2x1 mx-auto'>Generation costs 50 credits. You have {userdata.credits} credits.</p>
         </motion.div>
-        <div className='mb-14'>
+        <div className={busy ? 'mb-6' : 'mb-14'}>
           <label htmlFor='website-prompt' className='block text-xl font-semibold mb-3'>Describe your website</label>
           <WebsitePrompt prompt={prompt} setPrompt={setPrompt} busy={busy} />
         </div>
+        {busy && <div className="mx-auto mb-6 max-w-xl rounded-2xl border border-white/10 bg-zinc-900/60">
+          <GenerationProgress stage="creating" />
+        </div>}
         <p role="alert" className="mb-4 text-center text-red-300">{error}</p>
         <div className='flex justify-center'>
           <motion.button
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.96 }}
-            className='px-14 py-4 rounded-2xl font-semibold text-lg bg-white text-black' disabled={busy || userdata.credits < 50} onClick={()=>{handleGenerateWebsite(prompt)}}>
+            whileHover={busy ? undefined : { scale: 1.05 }}
+            whileTap={busy ? undefined : { scale: 0.96 }}
+            className='inline-flex items-center justify-center gap-3 px-14 py-4 rounded-2xl font-semibold text-lg bg-white text-black' disabled={busy || userdata.credits < 50} onClick={()=>{handleGenerateWebsite(prompt)}}>
+            {busy && <ProgressSpinner />}
             {busy ? "Building your website…" : userdata.credits < 50 ? "Insufficient credits" : "Generate Website"}
           </motion.button>
         </div>
