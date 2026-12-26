@@ -1,6 +1,6 @@
 import crypto from "node:crypto"
 import mongoose from "mongoose"
-import generateResponse from "../config/openrouter.js"
+import generateResponse, { GenerationError } from "../config/openrouter.js"
 import User from "../models/user.model.js"
 import Website from "../models/website.model.js"
 import extractJson from "../utils/jsonremover.js"
@@ -26,13 +26,38 @@ export async function deleteWebsite(req, res) {
     res.sendStatus(204)
 }
 
+const failureMessages = {
+    authorization: "The AI service could not authenticate. Please contact support.",
+    provider_balance: "The AI service is temporarily unavailable due to its account limit.",
+    rate_limit: "The AI service is rate-limited. Please wait before trying again.",
+    request_rejected: "The AI service could not process this request. Try a shorter or different prompt.",
+    timeout: "The AI took too long to respond. Please try again.",
+    network: "The AI service could not be reached. Please try again.",
+    incomplete_html: "The AI returned an incomplete website. Please try again.",
+    invalid_response: "The AI returned an invalid response. Please try again.",
+    provider_unavailable: "The AI service is temporarily unavailable. Please try again."
+}
+
 async function generate(instructions) {
+    const primary = process.env.OPENROUTER_MODEL || "openrouter/free"
+    // Only use a free fallback; never silently switch to a paid model.
+    const fallback = primary.endsWith(":free") ? "openrouter/free" : primary
+    const signal = AbortSignal.timeout(120000)
     for (let attempt = 0; attempt < 2; attempt++) {
-        const result = extractJson(await generateResponse(instructions))
-        if (typeof result?.code === "string" && result.code.length <= 1000000 &&
-            /<html[\s>][\s\S]*<\/html>\s*$/i.test(result.code)) return result
+        try {
+            const result = extractJson(await generateResponse(instructions, {
+                model: attempt === 0 ? primary : fallback, signal
+            }))
+            if (typeof result?.code === "string" && result.code.length <= 1000000 &&
+                /<html[\s>][\s\S]*<\/html>\s*$/i.test(result.code)) return result
+            throw new GenerationError("incomplete_html", null, true)
+        } catch (error) {
+            const failure = error instanceof GenerationError ? error : new GenerationError("invalid_response")
+            // Do not log prompts, model output, or credentials.
+            console.warn("AI generation failed", { code: failure.code, providerStatus: failure.providerStatus, attempt: attempt + 1 })
+            if (!failure.retryable || attempt === 1 || signal.aborted) throw failure
+        }
     }
-    throw new Error("Incomplete HTML")
 }
 
 export async function generatewebsite(req, res) {
@@ -48,10 +73,11 @@ export async function generatewebsite(req, res) {
     let result
     try {
         result = await generate(editing
-            ? "Revise this website and return its complete HTML in JSON.\n" + original.latestCode + "\nRequested changes: " + prompt
+            ? "Revise this website and return its complete HTML in JSON. Apply the requested change to the actual relevant elements and CSS. Preserve unrelated functionality and content. Only claim changes that appear in the returned code.\n" + original.latestCode + "\nRequested changes: " + prompt
             : systemPrompt(prompt))
-    } catch {
-        return res.status(502).json({ message: "Generation failed. No credits were used. Please retry." })
+    } catch (error) {
+        const reason = failureMessages[error.code] || "Generation failed. Please try again."
+        return res.status(502).json({ message: reason + " No credits were used.", code: error.code || "generation_failed" })
     }
     const message = typeof result.message === "string" && result.message.trim() ? result.message : "Website ready."
     const conversation = [{ role: "user", content: prompt }, { role: "ai", content: message }]

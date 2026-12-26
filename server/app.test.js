@@ -91,6 +91,68 @@ test('bad prompts and incomplete HTML cannot consume credits', async t => {
     assert.equal(charge.mock.callCount(),0)
 })
 
+test('rate limits, authorization errors and provider cooldowns do not retry or charge', async t => {
+    const charge = t.mock.method(User, 'findOneAndUpdate', async () => null)
+    let response
+    const call = t.mock.method(globalThis, 'fetch', async () => response)
+    for (const [status, code, headers] of [
+        [429, 'rate_limit', {}],
+        [401, 'authorization', {}],
+        [503, 'provider_unavailable', { 'Retry-After': '60' }],
+        [200, 'rate_limit', {}]
+    ]) {
+        response = Response.json({ error: { code: status === 200 ? 429 : status } }, { status, headers })
+        const previous = call.mock.callCount()
+        const result = await request('/api/website/generate', 'POST', { prompt })
+        assert.equal(result.status, 502)
+        const body = JSON.parse(result.text)
+        assert.equal(body.code, code)
+        assert.match(body.message, /No credits were used/)
+        assert.equal(call.mock.callCount(), previous + 1)
+    }
+    assert.equal(charge.mock.callCount(), 0)
+})
+
+test('a temporary free model failure falls back to a free model and charges once', async t => {
+    const previousModel = process.env.OPENROUTER_MODEL
+    process.env.OPENROUTER_MODEL = 'test/model:free'
+    t.after(() => {
+        if (previousModel === undefined) delete process.env.OPENROUTER_MODEL
+        else process.env.OPENROUTER_MODEL = previousModel
+    })
+    const updated = html.replace('Hello', 'Updated')
+    const models = []
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const body = JSON.parse(options.body)
+        models.push(body.model)
+        assert.equal(body.response_format.type, 'json_object')
+        assert.equal(body.reasoning.effort, 'low')
+        if (models.length === 1) return Response.json({ error: { code: 503 } }, { status: 503 })
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ code: updated }) } }] })
+    })
+    t.mock.method(Website, 'findOne', async () => ({ latestCode: html, __v: 2 }))
+    t.mock.method(mongoose.connection, 'transaction', fn => fn({}))
+    const charge = t.mock.method(User, 'findOneAndUpdate', async () => ({ ...user, credits: 75 }))
+    t.mock.method(Website, 'findOneAndUpdate', async (filter, update) => ({ _id: id, latestCode: update.$set.latestCode }))
+    const result = await request('/api/website/makechanges/' + id, 'POST', { prompt: 'Update the heading' })
+    assert.equal(result.status, 200)
+    assert.equal(JSON.parse(result.text).site.latestCode, updated)
+    assert.deepEqual(models, ['test/model:free', 'openrouter/free'])
+    assert.equal(charge.mock.callCount(), 1)
+})
+
+test('a timed-out AI request preserves credits and reports the timeout', async t => {
+    const call = t.mock.method(globalThis, 'fetch', async () => {
+        throw new DOMException('Test timeout', 'TimeoutError')
+    })
+    const charge = t.mock.method(User, 'findOneAndUpdate', async () => null)
+    const result = await request('/api/website/generate', 'POST', { prompt })
+    assert.equal(result.status, 502)
+    assert.equal(JSON.parse(result.text).code, 'timeout')
+    assert.equal(call.mock.callCount(), 1)
+    assert.equal(charge.mock.callCount(), 0)
+})
+
 test('generation and edits charge inside the save transaction', async t => {
     const session = {}
     t.mock.method(mongoose.connection,'transaction', fn => fn(session))
