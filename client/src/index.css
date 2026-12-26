@@ -1,0 +1,4 @@
+@import "tailwindcss";
+body { background: #050505; color: white; }
+button:not(:disabled) { cursor: pointer; }
+button:disabled { opacity: .55; cursor: not-allowed; }
