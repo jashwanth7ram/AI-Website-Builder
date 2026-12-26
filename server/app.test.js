@@ -10,6 +10,7 @@ import app from './app.js'
 import User from './models/user.model.js'
 import Website from './models/website.model.js'
 import { generatetoken } from './config/token.js'
+import { websiteResult } from './utils/website-result.js'
 
 process.env.JWT_SECRET = 'local-test-only'
 const user = { _id: new mongoose.Types.ObjectId(), credits: 100 }
@@ -141,7 +142,13 @@ test('a temporary free model failure falls back to a free model and charges once
     assert.equal(charge.mock.callCount(), 1)
 })
 
-test('a timed-out AI request preserves credits and reports the timeout', async t => {
+test('repeated free-model timeouts preserve credits and report the timeout', async t => {
+    const previousModel = process.env.OPENROUTER_MODEL
+    process.env.OPENROUTER_MODEL = 'openrouter/free'
+    t.after(() => {
+        if (previousModel === undefined) delete process.env.OPENROUTER_MODEL
+        else process.env.OPENROUTER_MODEL = previousModel
+    })
     const call = t.mock.method(globalThis, 'fetch', async () => {
         throw new DOMException('Test timeout', 'TimeoutError')
     })
@@ -149,14 +156,86 @@ test('a timed-out AI request preserves credits and reports the timeout', async t
     const result = await request('/api/website/generate', 'POST', { prompt })
     assert.equal(result.status, 502)
     assert.equal(JSON.parse(result.text).code, 'timeout')
-    assert.equal(call.mock.callCount(), 1)
+    assert.equal(call.mock.callCount(), 2)
     assert.equal(charge.mock.callCount(), 0)
+})
+
+test('a free-model timeout gets an independent retry and saves only the changed code', async t => {
+    const previousModel = process.env.OPENROUTER_MODEL
+    process.env.OPENROUTER_MODEL = 'test/model:free'
+    t.after(() => {
+        if (previousModel === undefined) delete process.env.OPENROUTER_MODEL
+        else process.env.OPENROUTER_MODEL = previousModel
+    })
+    const original = '<!DOCTYPE html><html><head><style>:root { --accent: green; } .hero {background: var(--accent)}</style></head><body><button>Go</button><script>document.querySelector("button").onclick=()=>alert("Hello")</script></body></html>'
+    const updated = original.replace('--accent: green', '--accent: red')
+    const requests = []
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const body = JSON.parse(options.body)
+        requests.push({ model: body.model, signal: options.signal })
+        assert.match(body.messages[1].content, /exact snippet/)
+        if (requests.length === 1) throw new DOMException('Test timeout', 'TimeoutError')
+        return Response.json({ choices: [{ message: { content: JSON.stringify({
+            message: 'Changed the accent to red.',
+            edits: [{ find: '--accent: green', replace: '--accent: red' }]
+        }) } }] })
+    })
+    t.mock.method(Website, 'findOne', async () => ({ latestCode: original, __v: 2 }))
+    t.mock.method(mongoose.connection, 'transaction', fn => fn({}))
+    const charge = t.mock.method(User, 'findOneAndUpdate', async () => ({ ...user, credits: 75 }))
+    const save = t.mock.method(Website, 'findOneAndUpdate', async (filter, update) => {
+        assert.equal(filter.__v, 2)
+        return { _id: id, latestCode: update.$set.latestCode }
+    })
+    const result = await request('/api/website/makechanges/' + id, 'POST', { prompt: 'Change the interface to red' })
+    assert.equal(result.status, 200)
+    assert.equal(JSON.parse(result.text).site.latestCode, updated)
+    assert.deepEqual(requests.map(r => r.model), ['test/model:free', 'openrouter/free'])
+    assert.notEqual(requests[0].signal, requests[1].signal)
+    assert.equal(charge.mock.callCount(), 1)
+    assert.equal(save.mock.callCount(), 1)
+})
+
+test('ambiguous and unchanged patches are rejected without saving or charging', async t => {
+    const original = '<!DOCTYPE html><html><body><p>green</p><p>green</p></body></html>'
+    t.mock.method(Website, 'findOne', async () => ({ latestCode: original, __v: 2 }))
+    const charge = t.mock.method(User, 'findOneAndUpdate', async () => null)
+    const save = t.mock.method(Website, 'findOneAndUpdate', async () => null)
+    let modelResult = { edits: [{ find: 'green', replace: 'red' }] }
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: JSON.stringify(modelResult) } }] }))
+    const revise = () => request('/api/website/makechanges/' + id, 'POST', { prompt: 'Change to red' })
+    let result = await revise()
+    assert.equal(result.status, 502)
+    assert.equal(JSON.parse(result.text).code, 'invalid_patch')
+    modelResult = { code: original }
+    result = await revise()
+    assert.equal(result.status, 502)
+    assert.equal(JSON.parse(result.text).code, 'unchanged_website')
+    assert.equal(charge.mock.callCount(), 0)
+    assert.equal(save.mock.callCount(), 0)
+})
+
+test('patch validation rejects missing snippets, partial documents and net no-op edits', () => {
+    assert.throws(() => websiteResult(JSON.stringify({ edits: [{ find: 'missing', replace: 'new' }] }), html), { code: 'invalid_patch' })
+    assert.throws(() => websiteResult(JSON.stringify({ edits: [{ find: '</html>', replace: '' }] }), html), { code: 'invalid_patch' })
+    assert.throws(() => websiteResult(JSON.stringify({ edits: [
+        { find: 'Hello', replace: 'Hi' }, { find: 'Hi', replace: 'Hello' }
+    ] }), html), { code: 'unchanged_website' })
+    const result = websiteResult(JSON.stringify({ edits: [
+        { find: 'Hello', replace: 'Hi' }, { find: 'Hi', replace: 'Welcome' }
+    ] }), html)
+    assert.equal(result.code, html.replace('Hello', 'Welcome'))
+    assert.equal(result.strategy, 'patch')
 })
 
 test('generation and edits charge inside the save transaction', async t => {
     const session = {}
     t.mock.method(mongoose.connection,'transaction', fn => fn(session))
-    t.mock.method(globalThis,'fetch', async () => Response.json({choices:[{message:{content:JSON.stringify({code:html})}}]}))
+    t.mock.method(globalThis,'fetch', async (url, options) => {
+        const body = JSON.parse(options.body)
+        const code = body.messages[1].content.includes('CURRENT HTML:') ? html.replace('Hello', 'Bookstore') : html
+        return Response.json({choices:[{message:{content:JSON.stringify({code})}}]})
+    })
     t.mock.method(User,'findOneAndUpdate', async (filter, update, options) => {
         assert.equal(options.session, session)
         assert.equal(filter.credits.$gte,-update.$inc.credits)
@@ -178,6 +257,7 @@ test('generation and edits charge inside the save transaction', async t => {
     assert.equal(created.site.latestCode,html)
     const edited = JSON.parse((await request('/api/website/makechanges/'+id,'POST',{prompt})).text)
     assert.equal(edited.credits,75)
+    assert.equal(edited.site.latestCode,html.replace('Hello', 'Bookstore'))
 })
 
 test('publication serves the snapshot in a sandbox and can be revoked', async t => {

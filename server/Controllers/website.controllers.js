@@ -3,7 +3,7 @@ import mongoose from "mongoose"
 import generateResponse, { GenerationError } from "../config/openrouter.js"
 import User from "../models/user.model.js"
 import Website from "../models/website.model.js"
-import extractJson from "../utils/jsonremover.js"
+import { editPrompt, websiteResult } from "../utils/website-result.js"
 import systemPrompt from "../utils/prompt.js"
 
 const owned = req => ({ _id: req.params.id, user: req.user._id })
@@ -35,27 +35,35 @@ const failureMessages = {
     network: "The AI service could not be reached. Please try again.",
     incomplete_html: "The AI returned an incomplete website. Please try again.",
     invalid_response: "The AI returned an invalid response. Please try again.",
+    invalid_patch: "The AI could not safely apply these changes. Please try again.",
+    unchanged_website: "The AI did not produce a change. Try describing the change more specifically.",
     provider_unavailable: "The AI service is temporarily unavailable. Please try again."
 }
 
-async function generate(instructions) {
+async function generate(instructions, original = null) {
     const primary = process.env.OPENROUTER_MODEL || "openrouter/free"
-    // Only use a free fallback; never silently switch to a paid model.
+    const free = primary === "openrouter/free" || primary.endsWith(":free")
     const fallback = primary.endsWith(":free") ? "openrouter/free" : primary
-    const signal = AbortSignal.timeout(120000)
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const editing = original !== null
+    const deadlines = editing ? [45000, 75000] : [90000, 120000]
+    for (let attempt = 0; attempt < deadlines.length; attempt++) {
+        const started = Date.now()
         try {
-            const result = extractJson(await generateResponse(instructions, {
-                model: attempt === 0 ? primary : fallback, signal
-            }))
-            if (typeof result?.code === "string" && result.code.length <= 1000000 &&
-                /<html[\s>][\s\S]*<\/html>\s*$/i.test(result.code)) return result
-            throw new GenerationError("incomplete_html", null, true)
+            // Give the fallback a fresh deadline instead of reusing an expired signal.
+            const content = await generateResponse(instructions, {
+                model: attempt === 0 ? primary : fallback,
+                signal: AbortSignal.timeout(deadlines[attempt]),
+                editing
+            })
+            const result = websiteResult(content, original)
+            console.info("AI generation completed", { strategy: result.strategy, attempt: attempt + 1, elapsedMs: Date.now() - started })
+            return result
         } catch (error) {
             const failure = error instanceof GenerationError ? error : new GenerationError("invalid_response")
             // Do not log prompts, model output, or credentials.
-            console.warn("AI generation failed", { code: failure.code, providerStatus: failure.providerStatus, attempt: attempt + 1 })
-            if (!failure.retryable || attempt === 1 || signal.aborted) throw failure
+            console.warn("AI generation failed", { code: failure.code, providerStatus: failure.providerStatus, attempt: attempt + 1, elapsedMs: Date.now() - started })
+            if (!failure.retryable || attempt === deadlines.length - 1 || (failure.code === "timeout" && !free))
+                throw failure
         }
     }
 }
@@ -72,9 +80,10 @@ export async function generatewebsite(req, res) {
 
     let result
     try {
-        result = await generate(editing
-            ? "Revise this website and return its complete HTML in JSON. Apply the requested change to the actual relevant elements and CSS. Preserve unrelated functionality and content. Only claim changes that appear in the returned code.\n" + original.latestCode + "\nRequested changes: " + prompt
-            : systemPrompt(prompt))
+        result = await generate(
+            editing ? editPrompt(original.latestCode, prompt) : systemPrompt(prompt),
+            editing ? original.latestCode : null
+        )
     } catch (error) {
         const reason = failureMessages[error.code] || "Generation failed. Please try again."
         return res.status(502).json({ message: reason + " No credits were used.", code: error.code || "generation_failed" })

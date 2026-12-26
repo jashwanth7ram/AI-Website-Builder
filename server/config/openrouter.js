@@ -18,7 +18,7 @@ function providerError(status, headers) {
     return new GenerationError("provider_unavailable", status, canRetry)
 }
 
-export default async function generateResponse(prompt, { model, signal } = {}) {
+export default async function generateResponse(prompt, { model, signal, editing = false } = {}) {
     let response
     try {
         response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
@@ -33,14 +33,16 @@ export default async function generateResponse(prompt, { model, signal } = {}) {
                 response_format: { type: "json_object" },
                 reasoning: { effort: "low" },
                 messages: [
-                    { role: "system", content: "Return only valid JSON with a short message and code containing a complete standalone HTML document. Escape the HTML string correctly and never truncate the document." },
+                    { role: "system", content: editing
+                        ? "Return only valid JSON matching the requested edits or full HTML format. Match source snippets exactly and escape JSON string values correctly."
+                        : "Return only valid JSON with a short message and code containing a complete standalone HTML document. Escape the HTML string correctly and never truncate the document." },
                     { role: "user", content: prompt }
                 ]
             })
         })
     } catch (error) {
         if (error.name === "TimeoutError" || error.name === "AbortError")
-            throw new GenerationError("timeout")
+            throw new GenerationError("timeout", null, true)
         throw new GenerationError("network", null, true)
     }
     if (!response.ok) throw providerError(response.status, response.headers)
@@ -50,7 +52,7 @@ export default async function generateResponse(prompt, { model, signal } = {}) {
         data = await response.json()
     } catch (error) {
         if (error.name === "TimeoutError" || error.name === "AbortError")
-            throw new GenerationError("timeout")
+            throw new GenerationError("timeout", null, true)
         throw new GenerationError("invalid_response", null, true)
     }
     // OpenRouter can return an error inside a successful HTTP response.
